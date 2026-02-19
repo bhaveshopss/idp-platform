@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: idp-platform
+  labels:
+    name: idp-platform
+    managed-by: argocd
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-agent-secrets
+  namespace: idp-platform
+type: Opaque
+data:
+  # Base64-encoded values — replace with real values or use External Secrets Operator
+  google-api-key: REPLACE_WITH_BASE64_ENCODED_KEY
