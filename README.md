@@ -93,6 +93,15 @@ idp-platform/
 
 ---
 
+## 🚀 Deployment & Usage
+
+**👉 [Click here for the full Deployment Guide](DEPLOY.md)** covering:
+
+- Local Development
+- Docker Deployment
+- Terraform Infrastructure
+- GitOps with ArgoCD
+
 ## 🐳 Docker — Local Development
 
 ### Prerequisites

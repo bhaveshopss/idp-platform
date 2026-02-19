@@ -27,7 +27,7 @@ from k8s_collector import (
     collect_cluster_health,
 )
 from log_analyzer import classify_errors, get_highest_severity
-from rag_chain import analyze_devops_issue, search_runbooks
+from rag_chain import analyze_devops_issue, search_runbooks_endpoint
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Logging
@@ -232,7 +232,7 @@ async def cluster_health():
 @app.post("/suggest-runbook")
 async def suggest_runbook(request: RunbookRequest):
     """Search internal runbooks for a matching error."""
-    results = search_runbooks(request.error_message, top_k=request.top_k)
+    results = search_runbooks_endpoint(request.error_message, top_k=request.top_k)
     return {
         "query": request.error_message,
         "results": results,

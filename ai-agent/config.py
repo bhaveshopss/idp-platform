@@ -1,41 +1,60 @@
-"""Centralized configuration for the AI DevOps Assistant."""
+"""
+Centralized configuration using environment variables.
+Loads from .env file if present.
+"""
 
 import os
-from pydantic_settings import BaseSettings
-from typing import Optional
+from pathlib import Path
+from dotenv import load_dotenv
+
+# Load .env from project root or parent
+env_path = Path(__file__).parent.parent / ".env"
+if env_path.exists():
+    load_dotenv(env_path)
+else:
+    env_path = Path(__file__).parent / ".env"
+    if env_path.exists():
+        load_dotenv(env_path)
 
 
-class Settings(BaseSettings):
-    """Application settings loaded from environment variables."""
+class Settings:
+    """Simple settings class reading from environment variables."""
 
-    # --- API & LLM ---
-    google_api_key: str = ""
-    gemini_model: str = "gemini-2.0-flash"
-    llm_temperature: float = 0.0
-    llm_max_output_tokens: int = 4096
+    @property
+    def google_api_key(self) -> str:
+        return os.getenv("GOOGLE_API_KEY", "")
 
-    # --- Vector DB ---
-    chroma_persist_dir: str = "./chroma_db"
-    runbook_dir: str = "./runbooks"
+    @property
+    def gemini_model(self) -> str:
+        return os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 
-    # --- Kubernetes ---
-    k8s_log_tail_lines: int = 200
-    k8s_event_limit: int = 50
-    k8s_in_cluster: bool = False  # Set True when deployed in EKS
+    @property
+    def log_level(self) -> str:
+        return os.getenv("LOG_LEVEL", "INFO")
 
-    # --- Server ---
-    app_host: str = "0.0.0.0"
-    app_port: int = 8000
-    cors_origins: str = "*"  # Comma-separated origins; restrict in prod
-    log_level: str = "INFO"
+    @property
+    def app_host(self) -> str:
+        return os.getenv("APP_HOST", "0.0.0.0")
 
-    # --- Feature Flags ---
-    enable_web_search: bool = False  # Enable when SerpAPI key is available
-    serpapi_key: Optional[str] = None
+    @property
+    def app_port(self) -> int:
+        return int(os.getenv("APP_PORT", "8000"))
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
+    @property
+    def cors_origins(self) -> str:
+        return os.getenv("CORS_ORIGINS", "*")
+
+    @property
+    def llm_temperature(self) -> float:
+        return float(os.getenv("LLM_TEMPERATURE", "0.1"))
+
+    @property
+    def llm_max_output_tokens(self) -> int:
+        return int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "2048"))
+
+    @property
+    def runbook_dir(self) -> str:
+        return os.getenv("RUNBOOK_DIR", str(Path(__file__).parent / "runbooks"))
 
 
 settings = Settings()

@@ -1,33 +1,43 @@
 """
-Production RAG chain with ChromaDB vector store and structured JSON output.
-Loads runbook documents, performs semantic search, and generates structured diagnoses.
+RAG Chain — AI Diagnostics Engine
+Uses Google Gemini (google-genai SDK) + local runbook search.
 """
 
-import os
 import json
+import os
+import re
 import logging
-import glob
-from typing import List, Dict, Any, Optional
+from pathlib import Path
 
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain.schema import HumanMessage, SystemMessage
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-
-from config import settings
-from models import Severity, ErrorCategory
-from log_analyzer import format_classifications_for_prompt
+from google import genai
 
 logger = logging.getLogger(__name__)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# System prompt — expert SRE with structured output
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Configuration ─────────────────────────────────────────────
+
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
+LLM_MAX_OUTPUT_TOKENS = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "2048"))
+RUNBOOK_DIR = os.getenv("RUNBOOK_DIR", str(Path(__file__).parent / "runbooks"))
+
+# ── Gemini Client ─────────────────────────────────────────────
+
+client = None
+if GOOGLE_API_KEY:
+    try:
+        client = genai.Client(api_key=GOOGLE_API_KEY)
+        logger.info(f"Gemini client initialized with model: {GEMINI_MODEL}")
+    except Exception as e:
+        logger.error(f"Failed to initialize Gemini client: {e}")
+
+# ── System Prompt ─────────────────────────────────────────────
 
 SYSTEM_PROMPT = """You are an expert DevOps Site Reliability Engineer (SRE) working at a company that runs Kubernetes clusters on AWS EKS and uses Terraform for infrastructure.
 
 Your job is to analyze errors reported by developers and provide a comprehensive, actionable diagnosis.
 
-You MUST respond in the following JSON format (and ONLY this JSON, no extra text):
+You MUST respond in the following JSON format (and ONLY this JSON, no extra text, no markdown fences):
 {
     "root_cause": "One-line summary of the root cause",
     "severity": "CRITICAL | HIGH | MEDIUM | LOW | INFO",
@@ -58,256 +68,179 @@ Rules:
 - Be specific about namespaces, pod names, and resource values in your commands.
 """
 
+# ── Runbook Functions ─────────────────────────────────────────
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Runbook loader — loads markdown files into a simple in-memory store
-# ──────────────────────────────────────────────────────────────────────────────
+def load_runbooks() -> dict:
+    """Load all runbook markdown files from the runbooks directory."""
+    runbooks = {}
+    runbook_path = Path(RUNBOOK_DIR)
+    if not runbook_path.exists():
+        logger.warning(f"Runbook directory not found: {RUNBOOK_DIR}")
+        return runbooks
 
-_runbook_cache: List[Dict[str, str]] = []
-
-
-def load_runbooks() -> List[Dict[str, str]]:
-    """Load all runbook markdown files from the runbook directory."""
-    global _runbook_cache
-    if _runbook_cache:
-        return _runbook_cache
-
-    runbook_path = os.path.join(os.path.dirname(__file__), settings.runbook_dir)
-    if not os.path.exists(runbook_path):
-        logger.warning(f"Runbook directory not found: {runbook_path}")
-        return []
-
-    for filepath in glob.glob(os.path.join(runbook_path, "*.md")):
+    for md_file in runbook_path.glob("*.md"):
         try:
-            with open(filepath, "r") as f:
-                content = f.read()
-            _runbook_cache.append({
-                "filename": os.path.basename(filepath),
-                "title": content.split("\n")[0].replace("#", "").strip(),
-                "content": content,
-            })
+            content = md_file.read_text(encoding="utf-8")
+            runbooks[md_file.name] = content
+            logger.debug(f"Loaded runbook: {md_file.name}")
         except Exception as e:
-            logger.error(f"Failed to load runbook {filepath}: {e}")
+            logger.error(f"Failed to load runbook {md_file.name}: {e}")
 
-    logger.info(f"Loaded {len(_runbook_cache)} runbooks")
-    return _runbook_cache
+    logger.info(f"Loaded {len(runbooks)} runbooks from {RUNBOOK_DIR}")
+    return runbooks
 
 
-def search_runbooks(query: str, top_k: int = 3) -> List[Dict[str, Any]]:
-    """
-    Simple keyword-based runbook search.
-    In production, replace with ChromaDB vector similarity search.
-    """
-    runbooks = load_runbooks()
+def search_runbooks(error_context: str, runbooks: dict, top_k: int = 3) -> list:
+    """Simple keyword search over runbooks."""
     if not runbooks:
         return []
 
+    keywords = set(re.findall(r'\b[A-Za-z]{3,}\b', error_context.lower()))
     scored = []
-    query_words = set(query.lower().split())
 
-    for rb in runbooks:
-        content_lower = rb["content"].lower()
-        # Score by keyword overlap
-        matches = sum(1 for word in query_words if word in content_lower)
-        if matches > 0:
-            scored.append({
-                "title": rb["title"],
-                "filename": rb["filename"],
-                "relevance_score": min(matches / max(len(query_words), 1), 1.0),
-                "summary": rb["content"][:200] + "...",
-            })
+    for name, content in runbooks.items():
+        content_lower = content.lower()
+        score = sum(1 for kw in keywords if kw in content_lower)
+        if score > 0:
+            scored.append((name, content, score))
 
-    scored.sort(key=lambda x: x["relevance_score"], reverse=True)
-    return scored[:top_k]
+    scored.sort(key=lambda x: x[2], reverse=True)
+    return [(name, content) for name, content, _ in scored[:top_k]]
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Main RAG analysis function
-# ──────────────────────────────────────────────────────────────────────────────
+# ── Main Analysis Function ───────────────────────────────────
 
 def analyze_devops_issue(
     error_context: str,
-    classifications: Optional[List[Dict[str, Any]]] = None,
-    k8s_data: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    classifications: list = None,
+    k8s_data: dict = None,
+) -> dict:
     """
-    Production RAG pipeline:
-    1. Pre-classify errors (already done by log_analyzer)
-    2. Search runbooks for relevant context
-    3. Construct rich prompt with all context
-    4. Call Gemini LLM for structured analysis
-    5. Parse and return structured JSON
+    Analyze a DevOps issue using Gemini LLM + runbook context.
+    Returns a structured diagnosis dict.
     """
+    # Load and search runbooks
+    runbooks = load_runbooks()
+    matched_runbooks = search_runbooks(error_context, runbooks)
 
-    # 1. Search runbooks
-    matching_runbooks = search_runbooks(error_context)
-    runbook_context = ""
-    if matching_runbooks:
-        runbook_context = "\n\nRelevant Internal Runbooks:\n"
-        for rb in matching_runbooks:
-            runbook_context += f"\n--- {rb['title']} ({rb['filename']}) ---\n{rb['summary']}\n"
+    # Build the prompt context
+    context_parts = [f"## Error Report\n{error_context}"]
 
-    # 2. Format pre-classifications
-    classification_context = ""
     if classifications:
-        classification_context = "\n\n" + format_classifications_for_prompt(classifications)
-
-    # 3. Format K8s data
-    k8s_context = ""
-    if k8s_data:
-        # Include key parts, not the full blob to stay within token limits
-        k8s_summary_parts = []
-        if "containers" in k8s_data:
-            k8s_summary_parts.append(f"Container Statuses: {json.dumps(k8s_data['containers'], indent=2)}")
-        if "events" in k8s_data:
-            k8s_summary_parts.append(f"Recent Events: {json.dumps(k8s_data['events'][:10], indent=2)}")
-        if "conditions" in k8s_data:
-            k8s_summary_parts.append(f"Deployment Conditions: {json.dumps(k8s_data['conditions'], indent=2)}")
-        if "resource_spec" in k8s_data:
-            k8s_summary_parts.append(f"Resource Spec: {json.dumps(k8s_data['resource_spec'], indent=2)}")
-        if "recent_logs" in k8s_data:
-            # Truncate logs to last 50 lines for token economy
-            logs = k8s_data["recent_logs"]
-            if isinstance(logs, str):
-                log_lines = logs.strip().split("\n")[-50:]
-                k8s_summary_parts.append(f"Recent Pod Logs (last 50 lines):\n" + "\n".join(log_lines))
-
-        if k8s_summary_parts:
-            k8s_context = "\n\nLive Kubernetes Cluster Data:\n" + "\n\n".join(k8s_summary_parts)
-
-    # 4. Construct the full prompt
-    full_prompt = f"""
---- Developer Error Report ---
-{error_context}
-{classification_context}
-{k8s_context}
-{runbook_context}
-
-Analyze this error comprehensively and respond in the required JSON format.
-"""
-
-    # 5. Call Gemini LLM
-    try:
-        if settings.google_api_key:
-            chat = ChatGoogleGenerativeAI(
-                temperature=settings.llm_temperature,
-                model=settings.gemini_model,
-                max_output_tokens=settings.llm_max_output_tokens,
-                google_api_key=settings.google_api_key,
+        context_parts.append(
+            "## Error Classifications\n"
+            + "\n".join(
+                f"- **{c.get('category', 'Unknown')}** (severity: {c.get('severity', 'UNKNOWN')}): {c.get('pattern', '')}"
+                for c in classifications
             )
-            result = chat.invoke([
-                SystemMessage(content=SYSTEM_PROMPT),
-                HumanMessage(content=full_prompt),
-            ])
+        )
 
-            # Parse the JSON response
-            return _parse_llm_response(result.content, matching_runbooks)
-        else:
-            # Mock response when no API key is set
-            return _generate_mock_response(error_context, classifications, matching_runbooks)
+    if k8s_data:
+        context_parts.append(f"## Kubernetes Cluster Data\n```json\n{json.dumps(k8s_data, indent=2, default=str)}\n```")
 
-    except Exception as e:
-        logger.error(f"LLM call failed: {e}")
-        return _generate_fallback_response(str(e), classifications, matching_runbooks)
+    if matched_runbooks:
+        runbook_text = "\n\n---\n\n".join(
+            f"### Runbook: {name}\n{content}" for name, content in matched_runbooks
+        )
+        context_parts.append(f"## Relevant Runbooks\n{runbook_text}")
+
+    full_context = "\n\n".join(context_parts)
+
+    # Try LLM call
+    if client:
+        try:
+            logger.info(f"Calling Gemini ({GEMINI_MODEL}) for analysis...")
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=f"{SYSTEM_PROMPT}\n\n---\n\nAnalyze this DevOps issue:\n\n{full_context}",
+                config={
+                    "temperature": LLM_TEMPERATURE,
+                    "max_output_tokens": LLM_MAX_OUTPUT_TOKENS,
+                },
+            )
+
+            response_text = response.text.strip()
+            
+            # Strip markdown fences if present
+            if response_text.startswith("```"):
+                lines = response_text.split("\n")
+                lines = lines[1:]  # Remove opening fence
+                if lines and lines[-1].startswith("```"):
+                    lines = lines[:-1]  # Remove closing fence
+                response_text = "\n".join(lines)
+
+            result = json.loads(response_text)
+            logger.info("Gemini analysis completed successfully")
+            return result
+
+        except json.JSONDecodeError as e:
+            logger.error(f"Failed to parse Gemini response as JSON: {e}")
+            logger.debug(f"Raw response: {response_text[:500]}")
+        except Exception as e:
+            logger.error(f"Gemini API call failed: {e}")
+    else:
+        logger.warning("No Gemini client — using fallback analysis")
+
+    # Fallback response
+    return _build_fallback_response(error_context, classifications, matched_runbooks)
 
 
-def _parse_llm_response(
-    raw_response: str,
-    runbooks: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Parse LLM JSON response with fallback handling."""
-    try:
-        # Clean potential markdown wrapping
-        cleaned = raw_response.strip()
-        if cleaned.startswith("```json"):
-            cleaned = cleaned[7:]
-        if cleaned.startswith("```"):
-            cleaned = cleaned[3:]
-        if cleaned.endswith("```"):
-            cleaned = cleaned[:-3]
-        cleaned = cleaned.strip()
+def _build_fallback_response(error_context: str, classifications: list = None, matched_runbooks: list = None) -> dict:
+    """Build a smart fallback response without LLM."""
+    error_lower = error_context.lower()
 
-        parsed = json.loads(cleaned)
-
-        # Ensure required fields exist
-        parsed.setdefault("root_cause", "Unable to determine root cause")
-        parsed.setdefault("severity", "MEDIUM")
-        parsed.setdefault("error_category", "Unknown")
-        parsed.setdefault("explanation", raw_response)
-        parsed.setdefault("fix_commands", [])
-        parsed.setdefault("prevention_tips", [])
-        parsed.setdefault("related_runbooks", [rb["filename"] for rb in runbooks])
-
-        return parsed
-
-    except json.JSONDecodeError:
-        logger.warning("Failed to parse LLM response as JSON, returning raw text")
+    # Detect common patterns
+    if "oomkilled" in error_lower or "exit code 137" in error_lower:
         return {
-            "root_cause": "See explanation",
-            "severity": "MEDIUM",
-            "error_category": "Unknown",
-            "explanation": raw_response,
-            "fix_commands": [],
-            "prevention_tips": [],
-            "related_runbooks": [rb["filename"] for rb in runbooks],
+            "root_cause": "Container killed by OOM (Out of Memory) — exit code 137",
+            "severity": "HIGH",
+            "error_category": "OOMKilled",
+            "explanation": "The container exceeded its memory limit and was killed by the Linux OOM killer. Exit code 137 = SIGKILL (128 + 9).",
+            "fix_commands": [
+                {"command": "kubectl top pod <pod-name> -n <namespace>", "description": "Check current memory usage", "risk_level": "LOW"},
+                {"command": "kubectl set resources deployment/<name> -n <namespace> --limits=memory=512Mi", "description": "Increase memory limit", "risk_level": "MEDIUM"},
+            ],
+            "prevention_tips": ["Set memory requests to p95 observed usage", "Enable Vertical Pod Autoscaler (VPA)"],
+            "related_runbooks": [name for name, _ in (matched_runbooks or [])],
+        }
+    elif "crashloopbackoff" in error_lower:
+        return {
+            "root_cause": "Container repeatedly crashing and being restarted by kubelet",
+            "severity": "HIGH",
+            "error_category": "CrashLoopBackOff",
+            "explanation": "Kubernetes is restarting the container with exponential back-off because it keeps failing.",
+            "fix_commands": [
+                {"command": "kubectl logs <pod-name> -n <namespace> --previous", "description": "Check previous container logs", "risk_level": "LOW"},
+                {"command": "kubectl describe pod <pod-name> -n <namespace>", "description": "Check pod events and exit code", "risk_level": "LOW"},
+            ],
+            "prevention_tips": ["Add proper health checks", "Check application startup dependencies"],
+            "related_runbooks": [name for name, _ in (matched_runbooks or [])],
+        }
+    else:
+        category = classifications[0].get("category", "Unknown") if classifications else "Unknown"
+        severity = classifications[0].get("severity", "MEDIUM") if classifications else "MEDIUM"
+        return {
+            "root_cause": f"Error detected: {error_context[:100]}",
+            "severity": severity,
+            "error_category": category,
+            "explanation": f"An error was detected: {error_context[:200]}. Further investigation is recommended.",
+            "fix_commands": [
+                {"command": "kubectl get events -n <namespace> --sort-by=.metadata.creationTimestamp", "description": "Check recent cluster events", "risk_level": "LOW"},
+                {"command": "kubectl describe pod <pod-name> -n <namespace>", "description": "Get detailed pod information", "risk_level": "LOW"},
+            ],
+            "prevention_tips": ["Set up monitoring and alerting", "Enable structured logging"],
+            "related_runbooks": [name for name, _ in (matched_runbooks or [])],
         }
 
 
-def _generate_mock_response(
-    error_context: str,
-    classifications: Optional[List[Dict[str, Any]]],
-    runbooks: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Generate a mock response when no API key is configured."""
-    severity = "MEDIUM"
-    category = "Unknown"
-    if classifications:
-        severity = classifications[0].get("severity", "MEDIUM")
-        category = classifications[0].get("category", "Unknown")
-
-    return {
-        "root_cause": f"[MOCK] Detected {category} error pattern",
-        "severity": severity,
-        "error_category": category,
-        "explanation": f"[MOCK MODE — No GOOGLE_API_KEY set]\nDetected error patterns: {json.dumps(classifications or [], indent=2)}\n\nOriginal error:\n{error_context[:500]}",
-        "fix_commands": [
-            {
-                "command": "kubectl describe pod <pod-name> -n <namespace>",
-                "description": "Get detailed pod information including events and conditions",
-                "risk_level": "LOW",
-            },
-            {
-                "command": "kubectl logs <pod-name> -n <namespace> --previous",
-                "description": "Check logs from the previous crashed container instance",
-                "risk_level": "LOW",
-            },
-        ],
-        "prevention_tips": [
-            "Set proper resource requests and limits for all containers",
-            "Configure health probes with appropriate initialDelaySeconds",
-        ],
-        "related_runbooks": [rb["filename"] for rb in runbooks],
-    }
-
-
-def _generate_fallback_response(
-    error_msg: str,
-    classifications: Optional[List[Dict[str, Any]]],
-    runbooks: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Generate a fallback response when LLM call fails."""
-    return {
-        "root_cause": "LLM analysis failed — see pre-classified errors below",
-        "severity": classifications[0]["severity"] if classifications else "MEDIUM",
-        "error_category": classifications[0]["category"] if classifications else "Unknown",
-        "explanation": f"The AI model could not be reached ({error_msg}). However, pattern-based analysis detected: {json.dumps(classifications or [])}",
-        "fix_commands": [
-            {
-                "command": "kubectl get events -n <namespace> --sort-by='.lastTimestamp'",
-                "description": "Check recent events in the namespace for clues",
-                "risk_level": "LOW",
-            }
-        ],
-        "prevention_tips": ["Ensure GOOGLE_API_KEY is set and valid"],
-        "related_runbooks": [rb["filename"] for rb in runbooks],
-    }
+def search_runbooks_endpoint(error_message: str, top_k: int = 3) -> list:
+    """Public function for the /suggest-runbook endpoint."""
+    runbooks = load_runbooks()
+    matches = search_runbooks(error_message, runbooks, top_k=top_k)
+    return [
+        {
+            "runbook_name": name,
+            "content_preview": content[:300] + "..." if len(content) > 300 else content,
+        }
+        for name, content in matches
+    ]
